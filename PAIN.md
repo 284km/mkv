@@ -18,7 +18,7 @@ against the same arena + POSIX sockets as `tcp_connect`. `SIGPIPE` is ignored so
 a client disconnecting mid-write drops the connection, not the process. A Mere
 program can now be a TCP server, not just a client.
 
-## P2 — a shared mutable map races across threads (fixed in-app; type-system gap noted)
+## P2 — a shared mutable map races across threads (fixed in-app; type-system gap fixed upstream, Mere v0.1.29)
 
 Serving connections on separate threads while sharing one mutable `Map`
 **compiles** — the type system classifies the map as shareable — but the native
@@ -33,10 +33,13 @@ are judged Send + Sync and cross a `spawn` boundary without complaint — even
 though the design intends region-bound containers to be thread-local.
 
 **Fix (in-app):** the actor model above — never share the map; route every
-command through one owner thread. **Upstream (not done here):** region-bound
-mutable containers should be `!Sync` so sharing one across `spawn` is a compile
-error. That touches the Send/Sync solver and needs a focused pass to avoid
-regressing legitimate `par_map` patterns.
+command through one owner thread. **Fix (upstream, Mere v0.1.29):**
+region-bound mutable containers (`Map` / `Vec` / `StrBuf`) are now classified
+`!Send && !Sync`, so capturing one in a spawned thread is a compile error —
+and the compile path (`mere -c`) now runs the same spawn-capture / borrow /
+channel-Send analyses as the interpreter, which it previously skipped
+entirely. The actor model (channels are Send+Sync) compiles unchanged; this
+very server is the regression test for that.
 
 ## P3 — allocator exhaustion in a long-lived process (partially fixed upstream, v0.1.25; reclamation open)
 
