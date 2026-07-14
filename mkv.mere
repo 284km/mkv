@@ -1,0 +1,215 @@
+// mkv.mere — a tiny key-value server that speaks the Redis wire protocol
+// (RESP2), so it can be driven by the real `redis-cli`.
+//
+//   $ mere -c mkv.mere > m.c && clang -O2 m.c -o mkv && ./mkv
+//   $ redis-cli -p 6380 set greeting hello
+//   $ redis-cli -p 6380 get greeting        # => "hello"
+//
+// Built as a dogfood to exercise the one server-side capability the
+// language was missing: generic TCP listen/accept (added in v0.1.24 as
+// tcp_listen / tcp_accept). Everything else reuses the fd + flat-arena
+// byte FFI that the redis/pg *clients* already use.
+//
+// Supported: PING, ECHO, SET, GET, DEL, EXISTS, COMMAND (redis-cli sends
+// COMMAND DOCS on connect).
+//
+// Concurrency (M2) uses an actor: one owner thread holds the Map and is
+// the ONLY thread that ever touches it. Each accepted connection is
+// served by its own spawned thread that never sees the store — it sends
+// the parsed command over a shared request channel and waits for the
+// reply on a per-connection reply channel. Sharing by communicating,
+// rather than sharing the Map: the store never crosses a thread boundary,
+// so there is no data race and no lock. (The naive alternative — sharing
+// the mutable Map directly across the connection threads — compiles today
+// but races: the Map is a lock-free array, so concurrent SET/GET lose
+// writes. Routing through the owner serialises every access.)
+
+// ---- server-side TCP (v0.1.24) + the shared byte-buffer FFI ----------
+extern fn tcp_listen: int -> int;
+extern fn tcp_accept: int -> int;
+extern fn tcp_read: int -> int -> int -> int;
+extern fn tcp_write: int -> int -> int -> int;
+extern fn tcp_close: int -> unit;
+extern fn mem_alloc: int -> int;
+extern fn mem_get_u8: int -> int -> int;
+extern fn mem_to_str: int -> int -> str;
+extern fn mem_copy_str: int -> int -> str -> int;
+
+let crlf = chr 13 ++ chr 10;
+
+// ---- RESP reply encoders (pure — interp-testable) --------------------
+let enc_simple = fn (s: str) -> "+" ++ s ++ crlf;
+let enc_err    = fn (s: str) -> "-ERR " ++ s ++ crlf;
+let enc_int    = fn (n: int) -> ":" ++ str_of_int n ++ crlf;
+let enc_bulk   = fn (s: str) -> "$" ++ str_of_int (str_len s) ++ crlf ++ s ++ crlf;
+let enc_null   = "$-1" ++ crlf;
+
+// ---- command dispatch (pure — mutates the shared store, interp-testable) --
+// Given the argument vector of one command (in order), return the RESP
+// reply bytes. SET/DEL mutate `store` in place (a shared mutable Map).
+let dispatch = fn (store) -> fn (argv: str list) ->
+  match argv with
+  | Nil -> enc_err "empty command"
+  | Cons (cmd0, rest) ->
+    let cmd = to_upper cmd0 in
+    if str_eq cmd "PING" then
+      (match rest with
+       | Cons (m, _) -> enc_bulk m
+       | Nil -> enc_simple "PONG")
+    else if str_eq cmd "ECHO" then
+      (match rest with
+       | Cons (m, _) -> enc_bulk m
+       | Nil -> enc_err "wrong number of arguments for 'echo'")
+    else if str_eq cmd "SET" then
+      (match rest with
+       | Cons (k, Cons (v, _)) -> let _ = map_set store k v in enc_simple "OK"
+       | _ -> enc_err "wrong number of arguments for 'set'")
+    else if str_eq cmd "GET" then
+      (match rest with
+       | Cons (k, _) -> if map_has store k then enc_bulk (map_get store k) else enc_null
+       | Nil -> enc_err "wrong number of arguments for 'get'")
+    else if str_eq cmd "DEL" then
+      (match rest with
+       | Cons (k, _) ->
+         if map_has store k then let _ = map_delete store k in enc_int 1 else enc_int 0
+       | Nil -> enc_err "wrong number of arguments for 'del'")
+    else if str_eq cmd "EXISTS" then
+      (match rest with
+       | Cons (k, _) -> if map_has store k then enc_int 1 else enc_int 0
+       | Nil -> enc_err "wrong number of arguments for 'exists'")
+    else if str_eq cmd "COMMAND" then enc_simple "OK"
+    else enc_err ("unknown command '" ++ cmd0 ++ "'");
+
+// ---- small helpers ----------------------------------------------------
+let rec rev_go = fn (xs: str list) -> fn (acc: str list) ->
+  match xs with
+  | Nil -> acc
+  | Cons (h, t) -> rev_go t (Cons (h, acc));
+let rev = fn (xs: str list) -> rev_go xs Nil;
+
+// ---- socket-side RESP reader (native only) ---------------------------
+// A one-byte scratch slot and a large payload buffer are allocated ONCE
+// and reused for every read: the flat arena is a bump allocator with no
+// free, so allocating per request would grow memory without bound.
+let rec read_line = fn (fd: int) -> fn (scratch: int) -> fn (acc: str) ->
+  let n = tcp_read fd scratch 1 in
+  if n < 1 then acc
+  else
+    let b = mem_get_u8 scratch 0 in
+    if b == 13 then
+      let _ = tcp_read fd scratch 1 in      // consume the '\n'
+      acc
+    else read_line fd scratch (acc ++ chr b);
+
+let rec read_exact = fn (fd: int) -> fn (buf: int) -> fn (want: int) -> fn (got: int) ->
+  if got >= want then got
+  else
+    let n = tcp_read fd (buf + got) (want - got) in
+    if n <= 0 then got
+    else read_exact fd buf want (got + n);
+
+// Read one "$<len>\r\n<payload>\r\n" bulk string; return the payload.
+let read_bulk = fn (fd: int) -> fn (scratch: int) -> fn (buf: int) ->
+  let hdr = read_line fd scratch "" in                 // "$<len>"
+  let len = int_of_str (substring hdr 1 (str_len hdr)) in
+  if len < 0 then ""
+  else
+    let _ = read_exact fd buf len 0 in
+    let _ = tcp_read fd scratch 1 in                 // trailing '\r'
+    let _ = tcp_read fd scratch 1 in                 // trailing '\n'
+    mem_to_str buf len;
+
+let rec read_bulks = fn (fd: int) -> fn (scratch: int) -> fn (buf: int) -> fn (k: int) -> fn (acc: str list) ->
+  if k <= 0 then acc
+  else read_bulks fd scratch buf (k - 1) (Cons (read_bulk fd scratch buf, acc));
+
+// Parse one client command (RESP array of bulk strings). Returns Nil on
+// EOF / a non-array line (redis-cli always uses the array form).
+let parse_command = fn (fd: int) -> fn (scratch: int) -> fn (buf: int) ->
+  let line = read_line fd scratch "" in
+  if str_len line == 0 then Nil
+  else if str_eq (substring line 0 1) "*" then
+    let n = int_of_str (substring line 1 (str_len line)) in
+    rev (read_bulks fd scratch buf n Nil)
+  else Nil;
+
+// ---- the store owner (actor) -----------------------------------------
+// Runs on one thread forever. It is the sole owner of the Map: it receives
+// (argv, reply_ch) messages from connection threads, applies the command,
+// and sends the RESP reply back down that connection's reply channel.
+// Because only this thread ever calls dispatch/map_*, no lock is needed.
+let rec store_owner = fn (store) -> fn (req_ch) ->
+  match channel_recv req_ch with
+  | (argv, reply_ch) ->
+    let reply = dispatch store argv in
+    let _ = channel_send reply_ch reply in
+    store_owner store req_ch;
+
+// ---- per-connection handler (spawned; never touches the store) -------
+// Reads commands off the socket, forwards each to the owner over req_ch,
+// waits for the reply on this connection's own reply_ch, writes it back.
+let rec handle_conn = fn (fd: int) -> fn (req_ch) -> fn (reply_ch) -> fn (scratch: int) -> fn (buf: int) -> fn (wbuf: int) ->
+  let argv = parse_command fd scratch buf in
+  match argv with
+  | Nil -> tcp_close fd
+  | Cons (_, _) ->
+    let _ = channel_send req_ch (argv, reply_ch) in
+    let reply = channel_recv reply_ch in
+    let n = mem_copy_str wbuf 0 reply in
+    let _ = tcp_write fd wbuf n in
+    handle_conn fd req_ch reply_ch scratch buf wbuf;
+
+// ---- bounded, recycled buffer pool -----------------------------------
+// The flat arena is a bump allocator with no free and a fixed cap, and
+// mem_alloc is not itself thread-safe — so we must NOT allocate per
+// connection inside the spawned handlers (that both races on the bump
+// pointer and exhausts the arena after a handful of connections). Instead
+// carve a fixed number of buffer slots ONCE, in the main thread, and hand
+// them out through a channel of free slot indices. A connection borrows a
+// slot on accept (blocking until one frees) and returns it on close, so
+// memory is bounded and reused. The channel doubles as a concurrency
+// limit: at most `slots` clients are served at once.
+let slots  = 32;
+let bufsz  = 65536;                 // per-connection read + write buffer
+let slotsz = 8 + bufsz + bufsz;     // scratch(8) + buf + wbuf
+
+let rec fill_slots = fn (free_ch) -> fn (i: int) ->
+  if i >= slots then ()
+  else let _ = channel_send free_ch i in fill_slots free_ch (i + 1);
+
+// ---- accept loop: spawn one handler thread per connection ------------
+// Only the request channel (a Channel, Send), the fd (an int), the free-slot
+// channel, and the arena base offset (an int) cross the spawn boundary —
+// never the store.
+let rec accept_loop = fn (srv: int) -> fn (req_ch) -> fn (free_ch) -> fn (base: int) ->
+  let c = tcp_accept srv in
+  if c < 0 then accept_loop srv req_ch free_ch base
+  else
+    let slot = channel_recv free_ch in            // blocks until a slot is free
+    let _ = spawn (fn () ->
+      let sb = base + slot * slotsz in
+      let scratch = sb in
+      let buf = sb + 8 in
+      let wbuf = sb + 8 + bufsz in
+      let reply_ch = channel_new () in
+      let _ = handle_conn c req_ch reply_ch scratch buf wbuf in
+      channel_send free_ch slot) in               // return the slot on close
+    accept_loop srv req_ch free_ch base;
+
+// ---- main -------------------------------------------------------------
+let port = 6380 in
+let srv = tcp_listen port in
+if srv < 0 then
+  let _ = print_err ("mkv: could not listen on port " ++ str_of_int port) in
+  1
+else
+  let _ = print ("mkv listening on :" ++ str_of_int port) in
+  let store = map_new () in
+  let req_ch = channel_new () in
+  let free_ch = channel_new () in
+  let base = mem_alloc (slots * slotsz) in
+  let _ = fill_slots free_ch 0 in
+  // Run the accept loop on a spawned thread; keep the store owner on the
+  // main thread so the Map lives for the whole process.
+  let _ = spawn (fn () -> accept_loop srv req_ch free_ch base) in
+  store_owner store req_ch

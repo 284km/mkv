@@ -1,0 +1,65 @@
+# PAIN — language findings surfaced by mkv
+
+The point of a dogfood is to find where the language hurts. `mkv` was aimed at
+one untested capability (accepting TCP connections) and one untested regime
+(many clients at once). Here is what it found, in order of depth.
+
+## P1 — no server-side TCP (fixed upstream, v0.1.24)
+
+The runtime had a full TCP *client* FFI (`tcp_connect` / `tcp_read` /
+`tcp_write` / `tcp_close`, on fd handles + a flat byte arena) used by the
+Postgres/Redis clients, and a monolithic HTTP-specific `http_serve`, but **no
+generic `tcp_listen` / `tcp_accept`**. A Redis-wire server needs raw framing
+and persistent connections, so `http_serve` did not fit.
+
+**Fix:** added `tcp_listen : int -> int` (socket + `SO_REUSEADDR` + bind +
+listen) and `tcp_accept : int -> int` (blocking accept) as native FFI, emitted
+against the same arena + POSIX sockets as `tcp_connect`. `SIGPIPE` is ignored so
+a client disconnecting mid-write drops the connection, not the process. A Mere
+program can now be a TCP server, not just a client.
+
+## P2 — a shared mutable map races across threads (fixed in-app; type-system gap noted)
+
+Serving connections on separate threads while sharing one mutable `Map`
+**compiles** — the type system classifies the map as shareable — but the native
+map is a lock-free array (`keys[]` / `values[]` / `len++`, realloc on growth)
+with no synchronization. Under 8 concurrent clients doing 200 SET-then-GET each,
+~2% of GETs returned nil for a key that SET had just acknowledged: classic lost
+updates from concurrent `len++` / realloc.
+
+Root cause of the *silent* part: the Send/Sync classifier treats a region-bound
+container's region marker (a type variable) optimistically, so `Map` (and `Vec`)
+are judged Send + Sync and cross a `spawn` boundary without complaint — even
+though the design intends region-bound containers to be thread-local.
+
+**Fix (in-app):** the actor model above — never share the map; route every
+command through one owner thread. **Upstream (not done here):** region-bound
+mutable containers should be `!Sync` so sharing one across `spawn` is a compile
+error. That touches the Send/Sync solver and needs a focused pass to avoid
+regressing legitimate `par_map` patterns.
+
+## P3 — no per-request reclamation for a long-lived process (open; the deep one)
+
+This is the finding `mkv` could not engineer around, and the real result of the
+exercise. Two allocators bit:
+
+- **The byte arena** (`mem_alloc`) is a 16 MB bump allocator with no free and no
+  thread safety. Allocating per-connection buffers inside the handler threads
+  both raced on the bump pointer and exhausted the arena after ~8 connections.
+  *Worked around* with a fixed pool of buffers allocated once in the main thread
+  and recycled over a channel of free slots (200 sequential connections: clean).
+
+- **The default region** (where Mere values live) is a 4 MB, lock-guarded,
+  never-freed bump region. Idiomatic per-command code — building the reply
+  string, consing the argument list, the request tuple — all allocates there and
+  is never reclaimed. A sustained concurrent load (~8000 commands) exhausts it
+  and aborts with `region OOM`. A recycled buffer pool cannot help: these are
+  language-level allocations, not arena buffers.
+
+`region R { ... }` blocks *do* free at scope exit, so a per-command region is the
+natural idea — but a stored value (from `SET`) must outlive the command, and the
+map keeps the pointer without copying, so it would dangle. Making per-request
+allocation reclaimable while stored values escape to the store's lifetime is the
+crux: request-scoped vs session-scoped lifetime in a long-lived process. It is
+squarely a memory-model question, left open here as the honest headline of the
+dogfood.
