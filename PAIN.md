@@ -38,28 +38,38 @@ mutable containers should be `!Sync` so sharing one across `spawn` is a compile
 error. That touches the Send/Sync solver and needs a focused pass to avoid
 regressing legitimate `par_map` patterns.
 
-## P3 — no per-request reclamation for a long-lived process (open; the deep one)
+## P3 — allocator exhaustion in a long-lived process (partially fixed upstream, v0.1.25; reclamation open)
 
-This is the finding `mkv` could not engineer around, and the real result of the
-exercise. Two allocators bit:
+This is the deepest finding, and the real result of the exercise. Two
+allocators bit:
 
-- **The byte arena** (`mem_alloc`) is a 16 MB bump allocator with no free and no
-  thread safety. Allocating per-connection buffers inside the handler threads
-  both raced on the bump pointer and exhausted the arena after ~8 connections.
-  *Worked around* with a fixed pool of buffers allocated once in the main thread
-  and recycled over a channel of free slots (200 sequential connections: clean).
+- **The byte arena** (`mem_alloc`) is a 16 MB bump allocator with no free, and
+  its bump pointer was neither thread-safe nor bounds-checked. Allocating
+  per-connection buffers inside the handler threads both raced on the bump
+  pointer and exhausted the arena after ~8 connections — silently, by writing
+  past its end. *Worked around in-app* with a fixed pool of buffers allocated
+  once in the main thread and recycled over a channel of free slots (200
+  sequential connections: clean). *Fixed upstream* (v0.1.25): the bump pointer
+  is now mutex-guarded and bounds-checked, so exhaustion fails loudly instead
+  of corrupting memory.
 
-- **The default region** (where Mere values live) is a 4 MB, lock-guarded,
-  never-freed bump region. Idiomatic per-command code — building the reply
-  string, consing the argument list, the request tuple — all allocates there and
-  is never reclaimed. A sustained concurrent load (~8000 commands) exhausts it
-  and aborts with `region OOM`. A recycled buffer pool cannot help: these are
-  language-level allocations, not arena buffers.
+- **The default region** (where Mere values live) was a 4 MB, never-freed bump
+  block that **aborted** on overflow. Idiomatic per-command code — building the
+  reply string, consing the argument list, the request tuple — all allocates
+  there and is never reclaimed, so a sustained concurrent load (~8,000 commands)
+  crashed the server with `region OOM`. A recycled buffer pool cannot help:
+  these are language-level allocations, not arena buffers. *Fixed upstream*
+  (v0.1.25): **regions now grow by chaining geometrically larger blocks**
+  (blocks never move, so pointers stay valid). The same load, and a 10× larger
+  one (80,000 commands, 8 concurrent clients), now runs clean.
 
-`region R { ... }` blocks *do* free at scope exit, so a per-command region is the
-natural idea — but a stored value (from `SET`) must outlive the command, and the
-map keeps the pointer without copying, so it would dangle. Making per-request
-allocation reclaimable while stored values escape to the store's lifetime is the
-crux: request-scoped vs session-scoped lifetime in a long-lived process. It is
-squarely a memory-model question, left open here as the honest headline of the
-dogfood.
+**What remains open — growth is not reclamation.** The server's memory still
+grows in proportion to total traffic served (~a few hundred bytes per command),
+because per-command allocations live for the process lifetime. `region R { ... }`
+blocks *do* free at scope exit, so a per-command region is the natural idea —
+but a stored value (from `SET`) must outlive the command, and the map keeps the
+pointer without copying, so it would dangle; and string/cons allocations always
+target the default region regardless of the enclosing block. Making per-request
+allocation reclaimable while stored values escape to the store's lifetime needs
+type-level lifetime tracking for strings — squarely the memory-model open
+question, recorded as the honest headline of this dogfood.

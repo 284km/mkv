@@ -45,11 +45,14 @@ stays bounded and is reused across connections.
 ## Status & limits
 
 `mkv` is a demonstration, not a production cache. See [PAIN.md](PAIN.md) for the
-language findings this dogfood surfaced — including a real one it did **not**
-work around: idiomatic per-command allocation accumulates in a program-lifetime
-region that is never reclaimed, so a server under sustained heavy load
-eventually runs out of that region. That is a memory-model gap for long-lived
-processes, recorded here as the honest result of the exercise.
+language findings this dogfood surfaced. The deepest one drove a language fix:
+sustained load used to crash the server at ~8k commands with `region OOM`
+(Mere's regions were fixed-cap bump blocks that aborted on overflow); as of
+Mere v0.1.25 regions grow by chaining blocks, and an 80k-command concurrent
+load runs clean. The honest remaining edge: growth is not reclamation —
+per-command allocations still live for the process lifetime, so memory grows
+with total traffic served. True per-request reclamation needs type-level
+lifetime tracking, recorded in PAIN.md as the open memory-model question.
 
 ## Roadmap
 
