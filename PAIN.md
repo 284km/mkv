@@ -73,6 +73,23 @@ blocks *do* free at scope exit, so a per-command region is the natural idea —
 but a stored value (from `SET`) must outlive the command, and the map keeps the
 pointer without copying, so it would dangle; and string/cons allocations always
 target the default region regardless of the enclosing block. Making per-request
-allocation reclaimable while stored values escape to the store's lifetime needs
-type-level lifetime tracking for strings — squarely the memory-model open
-question, recorded as the honest headline of this dogfood.
+allocation reclaimable while stored values escape to the store's lifetime was
+the crux.
+
+**Resolved upstream (Mere v0.1.30–31), driven by this finding.** Two stages:
+containers now *own their contents* (`map_set` deep-copies key and value into
+the map's region; channel payloads copy through a per-message region so a
+sender's scratch can die while the message is in flight), and `region R { }`
+blocks now capture every value allocation in their body and reclaim it at
+exit, copying the block's result out. This server adopted a per-command region
+in both the connection handler and the store owner — see `mkv.mere` — and
+under a sustained load of 5×80k commands with fresh connections each round,
+**RSS now stays flat** (~10 MB oscillation, no growth with total traffic
+served), where it previously grew without bound and, before v0.1.25, aborted
+at ~8k commands.
+
+Remaining micro-edges, recorded honestly: an overwrite-heavy `SET` workload
+still grows the store's own region slowly (a replaced value's old copy leaks
+in the bump region — tens of bytes per overwrite), and closure environments
+are deliberately program-lifetime. Neither has been a practical limit in
+testing.

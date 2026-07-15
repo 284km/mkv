@@ -138,26 +138,41 @@ let parse_command = fn (fd: int) -> fn (scratch: int) -> fn (buf: int) ->
 // (argv, reply_ch) messages from connection threads, applies the command,
 // and sends the RESP reply back down that connection's reply channel.
 // Because only this thread ever calls dispatch/map_*, no lock is needed.
+//
+// Each command runs inside a `region` block (Mere v0.1.31): the received
+// argv, the reply string, and every intermediate string are reclaimed at
+// the end of the command. Values that must outlive the command escape by
+// copy — map_set copies into the store's own region, channel_send copies
+// into a per-message region — so the server's memory stays flat under
+// sustained load instead of growing with total traffic served.
 let rec store_owner = fn (store) -> fn (req_ch) ->
-  match channel_recv req_ch with
-  | (argv, reply_ch) ->
-    let reply = dispatch store argv in
-    let _ = channel_send reply_ch reply in
-    store_owner store req_ch;
+  let _ = region Rq {
+    match channel_recv req_ch with
+    | (argv, reply_ch) ->
+      let reply = dispatch store argv in
+      channel_send reply_ch reply
+  } in
+  store_owner store req_ch;
 
 // ---- per-connection handler (spawned; never touches the store) -------
 // Reads commands off the socket, forwards each to the owner over req_ch,
 // waits for the reply on this connection's own reply_ch, writes it back.
+// Same per-command region discipline as the owner: parsed strings and the
+// received reply die with each iteration.
 let rec handle_conn = fn (fd: int) -> fn (req_ch) -> fn (reply_ch) -> fn (scratch: int) -> fn (buf: int) -> fn (wbuf: int) ->
-  let argv = parse_command fd scratch buf in
-  match argv with
-  | Nil -> tcp_close fd
-  | Cons (_, _) ->
-    let _ = channel_send req_ch (argv, reply_ch) in
-    let reply = channel_recv reply_ch in
-    let n = mem_copy_str wbuf 0 reply in
-    let _ = tcp_write fd wbuf n in
-    handle_conn fd req_ch reply_ch scratch buf wbuf;
+  let more = region Rc {
+    let argv = parse_command fd scratch buf in
+    match argv with
+    | Nil -> false
+    | Cons (_, _) ->
+      let _ = channel_send req_ch (argv, reply_ch) in
+      let reply = channel_recv reply_ch in
+      let n = mem_copy_str wbuf 0 reply in
+      let _ = tcp_write fd wbuf n in
+      true
+  } in
+  if more then handle_conn fd req_ch reply_ch scratch buf wbuf
+  else tcp_close fd;
 
 // ---- bounded, recycled buffer pool -----------------------------------
 // The flat arena is a bump allocator with no free and a fixed cap, and

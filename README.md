@@ -45,14 +45,14 @@ stays bounded and is reused across connections.
 ## Status & limits
 
 `mkv` is a demonstration, not a production cache. See [PAIN.md](PAIN.md) for the
-language findings this dogfood surfaced. The deepest one drove a language fix:
-sustained load used to crash the server at ~8k commands with `region OOM`
-(Mere's regions were fixed-cap bump blocks that aborted on overflow); as of
-Mere v0.1.25 regions grow by chaining blocks, and an 80k-command concurrent
-load runs clean. The honest remaining edge: growth is not reclamation —
-per-command allocations still live for the process lifetime, so memory grows
-with total traffic served. True per-request reclamation needs type-level
-lifetime tracking, recorded in PAIN.md as the open memory-model question.
+language findings this dogfood surfaced — the deepest one drove three language
+releases. Sustained load used to crash the server at ~8k commands with
+`region OOM`; v0.1.25 made regions grow instead of aborting, but memory still
+grew with total traffic served. As of Mere v0.1.30–31 (copy-on-store +
+reclaiming `region` blocks), each command runs in a per-command region in both
+the connection handler and the store owner, and **RSS stays flat under
+sustained load** (measured: 5×80k commands, fresh connections each round, no
+growth). The remaining micro-edges are recorded in PAIN.md.
 
 ## Roadmap
 
