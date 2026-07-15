@@ -59,4 +59,5 @@ growth). The remaining micro-edges are recorded in PAIN.md.
 - [x] M0 — `tcp_listen` / `tcp_accept` (the missing capability; Mere v0.1.24)
 - [x] M1 — RESP parser/encoder; single connection, persistent, sequential
 - [x] M2 — multi-client concurrency via the actor + channel model
-- [ ] M3 — bounded/streaming values; graceful shutdown; per-request lifetime
+- [x] M3 — per-request lifetime (per-command regions; Mere v0.1.30–31)
+- [ ] M4 — bounded/streaming values; graceful shutdown
