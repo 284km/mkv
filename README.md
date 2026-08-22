@@ -61,3 +61,25 @@ growth). The remaining micro-edges are recorded in PAIN.md.
 - [x] M2 — multi-client concurrency via the actor + channel model
 - [x] M3 — per-request lifetime (per-command regions; Mere v0.1.30–31)
 - [ ] M4 — bounded/streaming values; graceful shutdown
+
+## v0.2: the store compacts (mere-gcheap)
+
+The store owner is now a [mere-gcheap](https://github.com/284km/mere-gcheap)
+`Gcloop` step. The library owns a region loop that carries the store across
+arenas: between requests, when the writes since the last compaction outgrow
+the live size, the live entries are copied into a fresh arena and the old one
+-- holding every overwritten value and deleted entry -- is released.
+
+Before this, the store's arena grew with total traffic served, not with live
+data: `map_set` orphans the old copy inside the arena, and `map_delete`
+returns nothing to the allocator. The per-request `region` blocks could never
+reach those bytes -- they reclaim each request's own scratch, and the store's
+dead entries are precisely what outlives a request.
+
+Measured, 300k SETs overwriting 50 keys (~30 MB of dead copies), identical
+client, same commands byte-for-byte before and after:
+
+| | server RSS after churn |
+|---|---|
+| v0.1 (map only) | 36.0 MiB, linear in traffic |
+| v0.2 (Gcloop)   | **1.8 MiB**, bounded by live size |

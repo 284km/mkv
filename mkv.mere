@@ -35,6 +35,9 @@ extern fn mem_get_u8: int -> int -> int;
 extern fn mem_to_str: int -> int -> str;
 extern fn mem_copy_str: int -> int -> str -> int;
 
+
+import "mere-gcheap/gcloop.mere";
+
 let crlf = chr 13 ++ chr 10;
 
 // ---- RESP reply encoders (pure — interp-testable) --------------------
@@ -62,20 +65,20 @@ let dispatch = fn (store) -> fn (argv: str list) ->
        | Nil -> enc_err "wrong number of arguments for 'echo'")
     else if str_eq cmd "SET" then
       (match rest with
-       | Cons (k, Cons (v, _)) -> let _ = map_set store k v in enc_simple "OK"
+       | Cons (k, Cons (v, _)) -> let _ = Gcloop.put store k v in enc_simple "OK"
        | _ -> enc_err "wrong number of arguments for 'set'")
     else if str_eq cmd "GET" then
       (match rest with
-       | Cons (k, _) -> if map_has store k then enc_bulk (map_get store k) else enc_null
+       | Cons (k, _) -> if Gcloop.has store k then enc_bulk (Gcloop.get store k) else enc_null
        | Nil -> enc_err "wrong number of arguments for 'get'")
     else if str_eq cmd "DEL" then
       (match rest with
        | Cons (k, _) ->
-         if map_has store k then let _ = map_delete store k in enc_int 1 else enc_int 0
+         if Gcloop.has store k then let _ = Gcloop.del store k in enc_int 1 else enc_int 0
        | Nil -> enc_err "wrong number of arguments for 'del'")
     else if str_eq cmd "EXISTS" then
       (match rest with
-       | Cons (k, _) -> if map_has store k then enc_int 1 else enc_int 0
+       | Cons (k, _) -> if Gcloop.has store k then enc_int 1 else enc_int 0
        | Nil -> enc_err "wrong number of arguments for 'exists'")
     else if str_eq cmd "COMMAND" then enc_simple "OK"
     else enc_err ("unknown command '" ++ cmd0 ++ "'");
@@ -145,14 +148,24 @@ let parse_command = fn (fd: int) -> fn (scratch: int) -> fn (buf: int) ->
 // copy — map_set copies into the store's own region, channel_send copies
 // into a per-message region — so the server's memory stays flat under
 // sustained load instead of growing with total traffic served.
-let rec store_owner = fn (store) -> fn (req_ch) ->
+// v0.2 (mere-gcheap): the owner is a Gcloop step. The library owns a region
+// loop that carries the store across arenas; between requests, when the
+// writes since the last compaction outgrow the live size, the live entries
+// are copied into a fresh arena and the old one -- holding every overwritten
+// value and deleted entry -- is released. Before this, a SET-heavy client
+// grew the store's arena with every overwrite, forever: map_set orphans the
+// old copy inside the arena and map_delete returns nothing to the allocator.
+// The per-request `region Rq` is unchanged and orthogonal: it reclaims the
+// request's OWN scratch (argv, the reply string); the store's dead entries
+// are what it could never reach.
+let store_step = fn (req_ch) -> fn (store) ->
   let _ = region Rq {
     match channel_recv req_ch with
     | (argv, reply_ch) ->
       let reply = dispatch store argv in
       channel_send reply_ch reply
   } in
-  store_owner store req_ch;
+  GMore;
 
 // ---- per-connection handler (spawned; never touches the store) -------
 // Reads commands off the socket, forwards each to the owner over req_ch,
@@ -219,7 +232,6 @@ if srv < 0 then
   1
 else
   let _ = print ("mkv listening on :" ++ str_of_int port) in
-  let store = map_new () in
   let req_ch = channel_new () in
   let free_ch = channel_new () in
   let base = mem_alloc (slots * slotsz) in
@@ -227,4 +239,11 @@ else
   // Run the accept loop on a spawned thread; keep the store owner on the
   // main thread so the Map lives for the whole process.
   let _ = spawn (fn () -> accept_loop srv req_ch free_ch base) in
-  store_owner store req_ch
+  // The store now lives inside Gcloop.run's region loop (created there, so it
+  // binds to the loop's arena). The server never answers GDone; the loop IS
+  // the process.
+  // `: int` resolves GDone's payload type: this server never answers GDone,
+  // and a type nothing ever resolves is one the C backend refuses to emit
+  // map ops for (same family as mere's bare-None rule).
+  let _ = (Gcloop.run (store_step req_ch) : int) in
+  0

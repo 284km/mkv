@@ -1,0 +1,31 @@
+// heap: ids from a counter, a mark from roots through children, ids stable
+// across a collection, and a dropped root's whole subgraph gone.
+import "mere-gcheap/heap.mere";
+
+// values are "child,child" id lists encoded as strings ("" = leaf)
+let children_of = fn (v: str) ->
+  if str_eq v "" then (Nil : int list)
+  else
+    let rec go = fn (parts: str list) ->
+      (match parts with
+       | Nil -> (Nil : int list)
+       | Cons (p, rest) -> Cons (int_of_str p, go rest)) in
+    go (str_split v ",");
+
+let h = (map_new (), map_new ()) in
+let leaf1 = Heap.put h "" in
+let leaf2 = Heap.put h "" in
+let leaf3 = Heap.put h "" in
+let mid = Heap.put h (str_of_int leaf1 ++ "," ++ str_of_int leaf2) in
+let root = Heap.put h (str_of_int mid) in
+let _ = print ("before: " ++ str_of_int (Heap.len h)) in            // 5
+// collect with only `root` live: leaf3 must go, ids must survive
+let live = map_new () in
+let h2 = (map_new (), map_new ()) in
+let _ = Heap.collect h (Cons (root, Nil)) children_of live h2 in
+let _ = print ("after: " ++ str_of_int (Heap.len h2)) in            // 4
+let _ = print ("root kept: " ++ (if Heap.has h2 root then "yes" else "no")) in
+let _ = print ("leaf3 gone: " ++ (if Heap.has h2 leaf3 then "no" else "yes")) in
+// a fresh id after collection must not collide with a survivor
+let fresh = Heap.put h2 "" in
+print ("fresh id past all: " ++ (if fresh > root then "yes" else "no"))

@@ -1,0 +1,88 @@
+// gcloop -- the compaction loop (layer 1 of mere-gcheap).
+//
+// A long-running program whose state lives in a Map never gets its dead bytes
+// back: overwriting a key orphans the old copy inside the map's arena, and
+// map_delete removes the entry but returns nothing to the allocator. This
+// module owns a `region ... loop` (mere v0.1.296) that carries the store
+// across arenas: between steps, when enough garbage has accumulated, every
+// live entry is copied into a fresh map and the loop swaps arenas -- the dead
+// copies stay behind in the released one. The copy IS the compaction.
+//
+// A store is a PAIR: (meta, data). meta holds the write counter the trigger
+// reads. Write through Gcloop.put / Gcloop.del -- a raw map_set on data works
+// but is invisible to the trigger, and an overwrite-heavy store (the most
+// common kind: a cache, a KV) then never collects. That is not a theoretical
+// mistake: this file's own first test churned 50 keys ten thousand times,
+// map_len never moved, and the "bounded" footprint was one arena holding
+// every dead copy. Entry counts do not see overwrites; write counts do.
+//
+// The caller provides one function:
+//
+//   step : store -> gcstep['d]
+//
+// called repeatedly. Return GMore to keep serving (a server blocks on its
+// channel inside step), GDone d to stop; d is the loop's value. step is a
+// closure OUTSIDE the carry, so it may capture channels, sockets, whatever
+// it likes. Two rules the types cannot enforce:
+//
+//   - do not let the store escape step (a global, a return value): after a
+//     compaction it names a released arena. Take it from the argument, every
+//     call.
+//   - a safepoint is BETWEEN steps. One step that runs forever is never
+//     collected; size your steps accordingly.
+//
+// A server that never answers GDone must ANNOTATE the loop's result --
+// `(Gcloop.run step : int)` -- because a payload type nothing ever resolves
+// is one the C backend refuses to emit map operations for.
+
+type ('d) gcstep = GMore | GDone of 'd;
+
+module Gcloop {
+  // write into the store, visibly to the collection trigger.
+  let put = fn st -> fn (k: str) -> fn v ->
+    let (meta, data) = st in
+    let w = (if map_has meta "w" then map_get meta "w" else 0) in
+    let _ = map_set meta "w" (w + 1) in
+    let _ = map_set data k v in
+    ();
+
+  let del = fn st -> fn (k: str) ->
+    let (meta, data) = st in
+    let w = (if map_has meta "w" then map_get meta "w" else 0) in
+    let _ = map_set meta "w" (w + 1) in
+    (if map_has data k then map_delete data k else ());
+
+  let get = fn st -> fn (k: str) -> let (_, data) = st in map_get data k;
+  let has = fn st -> fn (k: str) -> let (_, data) = st in map_has data k;
+  let len = fn st -> let (_, data) = st in map_len data;
+
+  let rec _drive = fn (step) -> fn st -> fn (limit: int) ->
+    match step st with
+    | GDone d -> GDone d
+    | GMore ->
+      let (meta, _) = st in
+      let w = (if map_has meta "w" then map_get meta "w" else 0) in
+      if w > limit then GMore else _drive step st limit;
+
+  // run step until it answers GDone, compacting the store between steps
+  // whenever the writes since the last compaction outgrow the live size.
+  // The threshold is incremental -- max(live entries, 256) writes buy one
+  // compaction whose cost is proportional to the live entries -- so the
+  // total collection cost stays proportional to the total writes.
+  let run = fn (step) ->
+    region GCL loop x {
+      let st = (match x with
+                | Some prev -> prev
+                | None -> (map_new (), map_new ())) in
+      let (meta, data) = st in
+      let _ = map_set meta "w" 0 in
+      let limit = (if map_len data > 256 then map_len data else 256) in
+      match _drive step st limit with
+      | GDone d -> Done d
+      | GMore ->
+        let m2 = map_new () in
+        let _ = map_iter data (fn (k: str) -> fn v -> map_set m2 k v) in
+        let meta2 = map_new () in
+        Continue (meta2, m2)
+    };
+}

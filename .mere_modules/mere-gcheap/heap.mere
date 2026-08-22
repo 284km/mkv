@@ -1,0 +1,69 @@
+// heap -- an id-keyed object store (layer 2 of mere-gcheap).
+//
+// For state that is a GRAPH rather than a table: values refer to each other
+// by integer id, ids come from a counter (never from map_len -- once a
+// collector drops entries, map_len shrinks and a fresh id would collide with
+// a survivor's), and a mark phase decides what is live before a compaction.
+//
+// A heap is a pair of maps, made by the caller WHERE IT MUST LIVE -- usually
+// inside a gcloop-style region loop, so the maps bind to the loop's arena:
+//
+//   let h = (map_new (), map_new ()) in     // (counter, data)
+//
+// Marking needs one thing from the caller: `children`, a function from a
+// value to the ids it refers to. Roots are the caller's to ENUMERATE, not to
+// intuit: this library's first embedding chose ten root tables by intuition
+// out of a hundred and twenty, and the collector ate the current Thread
+// object out from under a Mutex. List every table that can hold an id.
+//
+// hp_collect fills caller-provided fresh maps instead of creating its own:
+// a scratch map born inside a library function would live in the default
+// region (the region of an unresolved slot) and leak a live-set per
+// collection. Born in the caller's loop scope, it dies with the arena.
+
+module Heap {
+  let put = fn h -> fn v ->
+    let (cnt, data) = h in
+    let id = (if map_has cnt "n" then map_get cnt "n" else 0) in
+    let _ = map_set cnt "n" (id + 1) in
+    let _ = map_set data (str_of_int id) v in
+    id;
+
+  let get = fn h -> fn (id: int) ->
+    let (_, data) = h in map_get data (str_of_int id);
+
+  let has = fn h -> fn (id: int) ->
+    let (_, data) = h in map_has data (str_of_int id);
+
+  let del = fn h -> fn (id: int) ->
+    let (_, data) = h in
+    if map_has data (str_of_int id) then map_delete data (str_of_int id) else ();
+
+  let len = fn h -> let (_, data) = h in map_len data;
+
+  // mark: an explicit worklist (depth is the live-set size, and it is a list,
+  // not the native stack). `live` is the caller's scratch map.
+  let rec _mark = fn data -> fn (children) -> fn live -> fn (work: int list) ->
+    match work with
+    | Nil -> ()
+    | Cons (id, rest) ->
+      let k = str_of_int id in
+      if map_has live k then _mark data children live rest
+      else
+        let _ = map_set live k 0 in
+        if map_has data k
+        then _mark data children live (list_append (children (map_get data k)) rest)
+        else _mark data children live rest;
+
+  // Mark everything reachable from `roots` through `children`, then fill the
+  // caller's fresh heap `h2` with the live entries (ids preserved -- this
+  // collector does not move ids, so ids held OUTSIDE the heap stay valid).
+  let collect = fn h -> fn (roots: int list) -> fn (children) -> fn live -> fn h2 ->
+    let (cnt, data) = h in
+    let (cnt2, data2) = h2 in
+    let _ = _mark data children live roots in
+    let _ = map_iter data (fn (k: str) -> fn v ->
+      if map_has live k then (let _ = map_set data2 k v in ()) else ()) in
+    let _ = map_set cnt2 "n" (if map_has cnt "n" then map_get cnt "n" else 0) in
+    ();
+}

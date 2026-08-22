@@ -1,0 +1,20 @@
+// gcloop's one job: a store churned far past its live size stays bounded.
+// 500 steps x 200 overwrites of ~100-byte values onto 50 keys: ~10 MB dead,
+// ~5 KB live. The value printed is the final entry count; the bound is what
+// the gate's footprint check asserts.
+import "mere-gcheap/gcloop.mere";
+
+let pad = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+let rec churn = fn st -> fn (k: int) ->
+  if k == 0 then ()
+  else
+    let _ = Gcloop.put st ("key" ++ str_of_int (k % 50)) (str_of_int k ++ pad) in
+    churn st (k - 1);
+let n = Gcloop.run (fn st ->
+  let c = (if Gcloop.has st "steps" then int_of_str (Gcloop.get st "steps") else 0) in
+  if c >= 500 then GDone (Gcloop.len st)
+  else
+    let _ = churn st 200 in
+    let _ = Gcloop.put st "steps" (str_of_int (c + 1)) in
+    GMore);
+print ("final entries: " ++ str_of_int n ++ "\n")
