@@ -1,0 +1,69 @@
+name: CI
+
+# WHY THIS EXISTS. This repository had no CI, and neither did any of the ~36
+# programs written in Mere. merelang/mere's CI checks that its `main` still
+# COMPILES this code (test/downstream/REPOS), but "does it build" and "does it
+# answer a Redis client the way Redis does" are different questions.
+#
+# The gate is a differential against redis-server itself, driven by the `redis`
+# gem -- a third-party client that does the encoding and parsing, so "mkv
+# speaks RESP2" is asserted by something with no stake in the answer. Nothing
+# is compared against a recording of mkv's own past output, which could catch a
+# change and never a mistake.
+#
+# redis-server IS INSTALLED HERE ON PURPOSE. Without it verify.sh still runs,
+# but the protocol answers go UNCHECKED and it says so -- only that a real
+# client could complete the session. Installing it is the difference between
+# running the gate and running the half of it that cannot fail.
+
+on:
+  push:
+  pull_request:
+  # The compiler moves daily and this repository does not, so a weekly run
+  # catches the case where nothing here changed and it broke anyway.
+  schedule:
+    - cron: "0 3 * * 1"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # BUILT FROM main, NOT FROM THE LATEST RELEASE -- this repository is
+      # developed against the compiler as it is. The cost is that a break
+      # upstream reddens this repository too, which is the truth of the
+      # dependency; merelang/mere's downstream_check tells the two apart from
+      # the other side.
+      - name: Check out the Mere compiler
+        uses: actions/checkout@v5
+        with:
+          repository: merelang/mere
+          path: .mere-compiler
+
+      - name: Set up OCaml
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.1"
+
+      - name: Build mere
+        run: |
+          cd .mere-compiler
+          opam install . --deps-only
+          opam exec -- dune build bin/mere.exe
+
+      - name: The client and the server that answer for RESP2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+          gem install --no-document redis
+          redis-server --version
+          ruby -e 'require "redis"; puts "redis gem #{Redis::VERSION}"'
+
+      # MEASURED before wiring it: 26 protocol answers identical to
+      # redis-server, and 8 clients x 400 writes with nothing lost -- the
+      # number the README claims for the actor.
+      - name: verify.sh — mkv against redis-server
+        run: MERE="$GITHUB_WORKSPACE/.mere-compiler/_build/default/bin/mere.exe" CC=clang sh verify.sh
