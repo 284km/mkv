@@ -214,14 +214,21 @@ let rec accept_loop = fn (srv: int) -> fn (req_ch) -> fn (free_ch) -> fn (base: 
   if c < 0 then accept_loop srv req_ch free_ch base
   else
     let slot = channel_recv free_ch in            // blocks until a slot is free
-    let _ = spawn (fn () ->
+    // The slot goes back whether the handler finished or failed: a thread's
+    // failure ends only that thread (Mere v0.1.586), and a handler that failed
+    // holding its slot kept it for good -- after `slots` failures the accept
+    // loop would wait here forever. Detached: nobody joins a handler.
+    let h = spawn (fn () ->
       let sb = base + slot * slotsz in
       let scratch = sb in
       let buf = sb + 8 in
       let wbuf = sb + 8 + bufsz in
       let reply_ch = channel_new () in
-      let _ = handle_conn c req_ch reply_ch scratch buf wbuf in
+      let _ = try_or_msg (fn () -> let _ = handle_conn c req_ch reply_ch scratch buf wbuf in 0)
+                         (fn (m: str) -> let _ = print_err ("mkv: handler failed: " ++ m) in
+                                         let _ = tcp_close c in 0) in
       channel_send free_ch slot) in               // return the slot on close
+    let _ = detach h in
     accept_loop srv req_ch free_ch base;
 
 // ---- main -------------------------------------------------------------
